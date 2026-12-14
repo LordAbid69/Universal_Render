@@ -1,0 +1,373 @@
+name: Render cartoon studio (parallel + resumable)
+
+# Put this at  .github/workflows/render.yml  (replace the old one) and keep ONE studio .zip in the repo root.
+#
+#  check / stills / still : one job (fast checks)
+#  draft / final          : PLAN -> N parallel SHARD jobs (each renders a block of shots) -> ASSEMBLE (audio, captions, video)
+#
+# Time limit: every shard stops itself before GitHub's 6 h kill (budget_minutes), uploads every finished frame,
+# and the run ends. Download the "frames-<mode>-shard-<n>" artifacts, put them in another repo/account (see RESUME below),
+# run again with the SAME mode and SAME chunks: finished frames are skipped, only the missing ones render.
+#
+# RESUME in another account:
+#   1. New repo: same studio zip in the root + this workflow.
+#   2. Create a Release (any tag, e.g. resume1) and attach the downloaded frames-<mode>-shard-<n>.zip files as assets
+#      (git push has a 100 MB file limit, release assets allow 2 GB each).
+#   3. Run workflow with the same mode + chunks and resume_release = resume1.
+#   (Small packs can instead go in a repo folder  resume/  with the same file names.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        type: choice
+        default: draft
+        options: [check, stills, still, draft, final]
+      chunks:
+        description: "Parallel shards for draft/final (keep the SAME number when resuming). Free plan runs up to 20 at once."
+        default: "20"
+      budget_minutes:
+        description: "Each job stops itself after this many minutes and saves its frames (max ~330)"
+        default: "320"
+      shot:
+        description: "mode=still: the shot number"
+        default: "12"
+      light_gain:
+        description: "mode=still: light multiplier"
+        default: "1.0"
+      uhd:
+        description: "final only: render 1440x2560"
+        type: boolean
+        default: false
+      resume_release:
+        description: "Release tag in THIS repo that holds frames-<mode>-shard-<n>.zip files from an earlier run (optional)"
+        default: ""
+      retention_days:
+        description: "Days GitHub keeps the artifacts (1-90)"
+        default: "30"
+
+concurrency:
+  group: render-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_VERSION: "4.5.11"
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  GALLIUM_DRIVER: llvmpipe
+  MESA_GL_VERSION_OVERRIDE: "4.5"
+  MESA_GLSL_VERSION_OVERRIDE: "450"
+
+jobs:
+  # ------------------------------------------------------------------ quick modes (one job)
+  quick:
+    if: inputs.mode == 'check' || inputs.mode == 'stills' || inputs.mode == 'still'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb ffmpeg unzip xz-utils libegl1 libgl1 libglx-mesa0 libgl1-mesa-dri mesa-vulkan-drivers \
+            libxi6 libxrender1 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libxext6 libgomp1
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: blender-dist
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          MAJOR="${BLENDER_VERSION%.*}"
+          curl -fL --retry 3 -o blender.tar.xz "https://download.blender.org/release/Blender${MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender-dist && tar -xf blender.tar.xz -C blender-dist --strip-components=1
+      - name: Unzip the studio
+        run: |
+          set -e
+          ZIP=$(ls -1 *.zip | head -n 1); rm -rf work && mkdir work && unzip -q "$ZIP" -d work
+          PROJ=$(dirname "$(find work -name run.py | head -n 1)")
+          echo "PROJ=$GITHUB_WORKSPACE/$PROJ" >> "$GITHUB_ENV"
+      - name: Run (stops itself before the limit)
+        env:
+          MODE: ${{ inputs.mode }}
+          SHOT: ${{ inputs.shot }}
+          GAIN: ${{ inputs.light_gain }}
+          BUDGET: ${{ inputs.budget_minutes }}
+        run: |
+          cd "$PROJ"
+          ARGS=()
+          if [ "$MODE" = check ]; then ARGS+=(--check); fi
+          if [ "$MODE" = stills ]; then ARGS+=(--stills); fi
+          if [ "$MODE" = still ]; then ARGS+=(--still "$SHOT"); if [ "$GAIN" != "0" ]; then ARGS+=(--light-gain "$GAIN"); fi; fi
+          set +e
+          xvfb-run -a -s "-screen 0 1280x1024x24" timeout -k 60 "${BUDGET}m" \
+            "$GITHUB_WORKSPACE/blender-dist/blender" -b -noaudio -P run.py -- "${ARGS[@]}"
+          echo "blender exit code: $?  (124 = stopped by the time budget; finished images are still uploaded)"
+          exit 0
+      - name: Upload whatever exists
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quick-${{ inputs.mode }}
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: warn
+          path: |
+            ${{ env.PROJ }}/out/sheet.jpg
+            ${{ env.PROJ }}/out/look_*.png
+            ${{ env.PROJ }}/out/stills/*.png
+            ${{ env.PROJ }}/out/shots.json
+
+  # ------------------------------------------------------------------ plan: build once, split shots into balanced blocks
+  plan:
+    if: inputs.mode == 'draft' || inputs.mode == 'final'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+      count: ${{ steps.split.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y unzip xz-utils libegl1 libgl1 libxi6 libxrender1 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libxext6 libgomp1
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: blender-dist
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          MAJOR="${BLENDER_VERSION%.*}"
+          curl -fL --retry 3 -o blender.tar.xz "https://download.blender.org/release/Blender${MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender-dist && tar -xf blender.tar.xz -C blender-dist --strip-components=1
+      - name: Unzip the studio
+        run: |
+          set -e
+          ZIP=$(ls -1 *.zip | head -n 1); rm -rf work && mkdir work && unzip -q "$ZIP" -d work
+          PROJ=$(dirname "$(find work -name run.py | head -n 1)")
+          echo "PROJ=$GITHUB_WORKSPACE/$PROJ" >> "$GITHUB_ENV"
+      - name: Build once (camera solver + shots.json), no rendering
+        run: |
+          cd "$PROJ"
+          "$GITHUB_WORKSPACE/blender-dist/blender" -b -noaudio -P run.py -- --check
+          ls out
+      - name: Split shots into balanced blocks
+        id: split
+        env:
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ['PROJ'], 'out', 'shots.json')))
+          shots = d['shots']; HANDLE = 9
+          sizes = []
+          for i, s in enumerate(shots):
+              nxt = shots[i+1] if i+1 < len(shots) else None
+              end = s['end'] + (HANDLE if nxt and nxt['dissolve'] else 0)
+              sizes.append(end - s['start'] + 1)
+          n = max(1, min(int(os.environ['CHUNKS']), len(shots)))
+          total = sum(sizes); cum = []; c = 0
+          for z in sizes: c += z; cum.append(c)
+          ends = []
+          for k in range(1, n):                     # cut at the shot boundary nearest to k/n of all frames
+              lo = ends[-1] + 1 if ends else 0; hi = len(shots) - 1 - (n - k)
+              ends.append(min(range(lo, hi + 1), key=lambda j: abs(cum[j] - total * k / n)))
+          ends.append(len(shots) - 1)
+          chunks, a = [], 0
+          for e in ends: chunks.append(dict(idx=len(chunks), a=a, b=e)); a = e + 1
+          print('shots', len(shots), 'frames', sum(sizes), 'chunks', len(chunks))
+          for c in chunks: print(c)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('matrix=' + json.dumps(dict(include=chunks)) + '\n')
+              f.write('count=' + str(len(chunks)) + '\n')
+          PY
+      - name: Upload plan (camera solve + shot list)
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          retention-days: ${{ inputs.retention_days }}
+          path: |
+            ${{ env.PROJ }}/out/camsolve.json
+            ${{ env.PROJ }}/out/shots.json
+
+  # ------------------------------------------------------------------ shards: render in parallel, save frames even on timeout
+  shard:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: shard ${{ matrix.idx }} (shots ${{ matrix.a }}-${{ matrix.b }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb ffmpeg unzip xz-utils libegl1 libgl1 libglx-mesa0 libgl1-mesa-dri mesa-vulkan-drivers \
+            libxi6 libxrender1 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libxext6 libgomp1
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: blender-dist
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          MAJOR="${BLENDER_VERSION%.*}"
+          curl -fL --retry 3 -o blender.tar.xz "https://download.blender.org/release/Blender${MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender-dist && tar -xf blender.tar.xz -C blender-dist --strip-components=1
+      - name: Unzip the studio
+        run: |
+          set -e
+          ZIP=$(ls -1 *.zip | head -n 1); rm -rf work && mkdir work && unzip -q "$ZIP" -d work
+          PROJ=$(dirname "$(find work -name run.py | head -n 1)")
+          echo "PROJ=$GITHUB_WORKSPACE/$PROJ" >> "$GITHUB_ENV"
+          mkdir -p "$PROJ/out"
+      - name: Get the camera solve from the plan
+        uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: ${{ env.PROJ }}/out
+      - name: Restore frames from an earlier run (resume)
+        env:
+          MODE: ${{ inputs.mode }}
+          IDX: ${{ matrix.idx }}
+          TAG: ${{ inputs.resume_release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PACK="frames-${MODE}-shard-${IDX}.zip"
+          mkdir -p resume
+          if [ ! -f "resume/$PACK" ] && [ -n "$TAG" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$PACK" --dir resume --clobber || echo "no pack $PACK in release $TAG"
+          fi
+          if [ -f "resume/$PACK" ]; then
+            unzip -q -o "resume/$PACK" -d "$PROJ/out" && echo "restored $PACK"
+            find "$PROJ/out" -name '*.part.png' -delete
+            echo "frames already present: $(find "$PROJ/out" -name '[0-9]*.png' | wc -l)"
+          else
+            echo "fresh start (no resume pack)"
+          fi
+      - name: Render this block (stops itself before the limit)
+        env:
+          MODE: ${{ inputs.mode }}
+          IDX: ${{ matrix.idx }}
+          A: ${{ matrix.a }}
+          B: ${{ matrix.b }}
+          BUDGET: ${{ inputs.budget_minutes }}
+          UHD: ${{ inputs.uhd }}
+        run: |
+          cd "$PROJ"
+          ARGS=(--range "$A" "$B")
+          if [ "$MODE" = draft ]; then ARGS+=(--draft); fi
+          if [ "$MODE" = final ] && [ "$UHD" = true ]; then ARGS+=(--uhd); fi
+          rm -f out/PACK_ROOT out/DONE_*; echo pack > out/PACK_ROOT
+          set +e
+          xvfb-run -a -s "-screen 0 1280x1024x24" timeout -k 60 "${BUDGET}m" \
+            "$GITHUB_WORKSPACE/blender-dist/blender" -b -noaudio -P run.py -- "${ARGS[@]}"
+          RC=$?
+          echo "blender exit code: $RC"
+          find out -name '*.part.png' -delete
+          if [ $RC -eq 0 ]; then
+            echo "shard complete" > "out/DONE_${MODE}_shard_${IDX}"
+          else
+            echo "::warning::shard $IDX did NOT finish (exit $RC). Its finished frames are uploaded; resume it later."
+          fi
+          exit 0
+      - name: Save frames (also after a timeout)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ inputs.mode }}-shard-${{ matrix.idx }}
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0
+          if-no-files-found: warn
+          path: |
+            ${{ env.PROJ }}/out/frames*/**
+            !${{ env.PROJ }}/out/frames*/**/*.part.png
+            ${{ env.PROJ }}/out/PACK_ROOT
+            ${{ env.PROJ }}/out/DONE_*
+
+  # ------------------------------------------------------------------ assemble: captions + audio + video, only if every shard finished
+  assemble:
+    needs: [plan, shard]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb ffmpeg unzip xz-utils libegl1 libgl1 libglx-mesa0 libgl1-mesa-dri mesa-vulkan-drivers \
+            libxi6 libxrender1 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libxext6 libgomp1
+      - name: Cache Blender
+        id: bcache
+        uses: actions/cache@v4
+        with:
+          path: blender-dist
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download Blender
+        if: steps.bcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          MAJOR="${BLENDER_VERSION%.*}"
+          curl -fL --retry 3 -o blender.tar.xz "https://download.blender.org/release/Blender${MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender-dist && tar -xf blender.tar.xz -C blender-dist --strip-components=1
+      - name: Unzip the studio
+        run: |
+          set -e
+          ZIP=$(ls -1 *.zip | head -n 1); rm -rf work && mkdir work && unzip -q "$ZIP" -d work
+          PROJ=$(dirname "$(find work -name run.py | head -n 1)")
+          echo "PROJ=$GITHUB_WORKSPACE/$PROJ" >> "$GITHUB_ENV"
+          mkdir -p "$PROJ/out"
+      - name: Download plan + every shard's frames
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{plan,frames-${{ inputs.mode }}-shard-*}"
+          path: ${{ env.PROJ }}/out
+          merge-multiple: true
+      - name: Check that every shard finished
+        env:
+          MODE: ${{ inputs.mode }}
+          COUNT: ${{ needs.plan.outputs.count }}
+        run: |
+          HAVE=$(ls "$PROJ"/out/DONE_${MODE}_shard_* 2>/dev/null | wc -l)
+          echo "finished shards: $HAVE of $COUNT"
+          if [ "$HAVE" != "$COUNT" ]; then
+            echo "::error::Not all shards finished (time limit or error). Download the frames-${MODE}-shard-* artifacts, then re-run (same mode, same chunks), optionally in another account with resume_release."
+            exit 1
+          fi
+      - name: Assemble video (captions, audio, grade) - renders nothing new
+        env:
+          MODE: ${{ inputs.mode }}
+          UHD: ${{ inputs.uhd }}
+          BUDGET: ${{ inputs.budget_minutes }}
+        run: |
+          cd "$PROJ"
+          ARGS=()
+          if [ "$MODE" = draft ]; then ARGS+=(--draft); fi
+          if [ "$MODE" = final ] && [ "$UHD" = true ]; then ARGS+=(--uhd); fi
+          xvfb-run -a -s "-screen 0 1280x1024x24" timeout -k 60 "${BUDGET}m" \
+            "$GITHUB_WORKSPACE/blender-dist/blender" -b -noaudio -P run.py -- "${ARGS[@]}"
+          ls -la out/*.mp4
+      - name: Upload the video
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.mode }}
+          retention-days: ${{ inputs.retention_days }}
+          path: |
+            ${{ env.PROJ }}/out/final*.mp4
+            ${{ env.PROJ }}/out/captions.ass
+            ${{ env.PROJ }}/out/shots.json
